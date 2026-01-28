@@ -1,0 +1,1121 @@
+{
+  "name": "Pie Assistant (RU)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pie-assistant",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const body = $json.body ?? $json;\nconst userIdRaw = body.user_id ?? body.userId ?? \"\";\nconst user_id = String(userIdRaw || \"\").trim() || \"anonymous\";\nconst message = String(body.message || \"\").trim();\nconst channel = String(body.channel || \"other\").trim() || \"other\";\nconst meta = body.meta || {};\nconst language = \"ru\";\nconst timezone = meta.timezone || null;\nreturn [{ json: { user_id, message, channel, meta: { language, timezone } } }];"
+      },
+      "id": "2",
+      "name": "Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{!!$env.PG_HOST}}",
+              "operation": "isTrue"
+            }
+          ]
+        }
+      },
+      "id": "3",
+      "name": "PG Available?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "CREATE TABLE IF NOT EXISTS pie_oven_profile (\n  user_id TEXT PRIMARY KEY,\n  oven_type TEXT,\n  convection BOOLEAN,\n  bakes_bottom_hot BOOLEAN,\n  typical_temp_c INT,\n  notes TEXT,\n  updated_at TIMESTAMP DEFAULT NOW()\n);\nCREATE TABLE IF NOT EXISTS pie_chat_history (\n  id SERIAL PRIMARY KEY,\n  user_id TEXT,\n  role TEXT,\n  content TEXT,\n  created_at TIMESTAMP DEFAULT NOW()\n);"
+      },
+      "id": "4",
+      "name": "Create Tables",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        600,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT user_id, oven_type, convection, bakes_bottom_hot, typical_temp_c, notes, updated_at\nFROM pie_oven_profile\nWHERE user_id = $1;",
+        "values": "={{[$json.user_id]}}"
+      },
+      "id": "5",
+      "name": "Get Oven Profile",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        800,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT role, content, created_at\nFROM pie_chat_history\nWHERE user_id = $1\nORDER BY created_at DESC\nLIMIT 10;",
+        "values": "={{[$json.user_id]}}"
+      },
+      "id": "6",
+      "name": "Get Chat History",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const base = $items(\"Normalize Input\")[0]?.json || {};\nconst profileRows = $items(\"Get Oven Profile\") || [];\nconst profile = profileRows.length > 0 ? profileRows[0].json : null;\nconst historyItems = $items(\"Get Chat History\") || [];\nconst history = historyItems.map((i) => i.json);\nreturn [{ json: { ...base, memory: { oven_profile: profile, chat_history: history } } }];"
+      },
+      "id": "7",
+      "name": "Build Memory (Postgres)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "key": "={{'pie_oven_profile_' + $json.user_id}}"
+      },
+      "id": "8",
+      "name": "Get Profile (DS)",
+      "type": "n8n-nodes-base.dataStore",
+      "typeVersion": 1,
+      "position": [
+        600,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "key": "={{'pie_chat_history_' + $json.user_id}}"
+      },
+      "id": "9",
+      "name": "Get Chat (DS)",
+      "type": "n8n-nodes-base.dataStore",
+      "typeVersion": 1,
+      "position": [
+        800,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const base = $items(\"Normalize Input\")[0]?.json || {};\nconst profileItem = $items(\"Get Profile (DS)\")[0]?.json;\nconst chatItem = $items(\"Get Chat (DS)\")[0]?.json;\nconst profile = profileItem?.value ?? null;\nconst history = Array.isArray(chatItem?.value) ? chatItem.value : [];\nreturn [{ json: { ...base, memory: { oven_profile: profile, chat_history: history } } }];"
+      },
+      "id": "10",
+      "name": "Build Memory (DS)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Ты классификатор запросов о выпечке пирогов. Верни строго JSON, без лишнего текста."
+          },
+          {
+            "role": "user",
+            "content": "={{\"Сообщение пользователя: \" + $json.message + \"\\n\\nПамять oven_profile: \" + JSON.stringify($json.memory?.oven_profile || null) + \"\\nПамять chat_history: \" + JSON.stringify($json.memory?.chat_history || []) + \"\\n\\nВерни JSON строго по схеме:\\n{\\n  \\\"intent\\\": \\\"recipe|step_by_step|adaptation|diagnostics|tool_question|other\\\",\\n  \\\"params\\\": {\\n    \\\"dough_type\\\": \\\"yeast|shortcrust|puff|batter|unknown\\\",\\n    \\\"filling_type\\\": \\\"dry|wet|meat|fruit|cheese|unknown\\\",\\n    \\\"oven_type\\\": \\\"electric|gas|unknown\\\",\\n    \\\"convection\\\": true/false/\\\"unknown\\\",\\n    \\\"pan_size\\\": \\\"string or unknown\\\",\\n    \\\"temperature_c\\\": number or null,\\n    \\\"time_min\\\": number or null,\\n    \\\"symptom\\\": \\\"hard|raw_inside|burnt_bottom|leaking_filling|not_rising|dry|other|none\\\",\\n    \\\"stage\\\": \\\"planning|baking_now|already_baked|unknown\\\"\\n  },\\n  \\\"missing_critical\\\": [\\\"...\\\"],\\n  \\\"assumptions\\\": [\\\"...\\\"]\\n}\\n\\nПравила:\\n- Используй память как дефолты, если она релевантна.\\n- missing_critical включает только то, что нужно для безопасного точного ответа.\\n- Если intent = diagnostics, symptom обязателен.\\n- Никакого текста вне JSON.\"}}"
+          }
+        ],
+        "responseFormat": "jsonObject",
+        "temperature": 0.2
+      },
+      "id": "11",
+      "name": "LLM Classify",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const base = $items(\"Build Memory (Postgres)\")[0]?.json ?? $items(\"Build Memory (DS)\")[0]?.json ?? {};\nconst raw = $json.message?.content ?? $json.choices?.[0]?.message?.content ?? $json.text ?? $json.content ?? $json;\nlet data;\ntry {\n  data = typeof raw === \"string\" ? JSON.parse(raw) : raw;\n} catch (e) {\n  data = {\n    intent: \"other\",\n    params: {\n      dough_type: \"unknown\",\n      filling_type: \"unknown\",\n      oven_type: \"unknown\",\n      convection: \"unknown\",\n      pan_size: \"unknown\",\n      temperature_c: null,\n      time_min: null,\n      symptom: \"none\",\n      stage: \"unknown\"\n    },\n    missing_critical: [\"unparseable\"],\n    assumptions: [\"Failed to parse LLM JSON\"]\n  };\n}\nif (!data.params) {\n  data.params = {\n    dough_type: \"unknown\",\n    filling_type: \"unknown\",\n    oven_type: \"unknown\",\n    convection: \"unknown\",\n    pan_size: \"unknown\",\n    temperature_c: null,\n    time_min: null,\n    symptom: \"none\",\n    stage: \"unknown\"\n  };\n}\ndata.missing_critical = Array.isArray(data.missing_critical) ? data.missing_critical : [];\ndata.assumptions = Array.isArray(data.assumptions) ? data.assumptions : [];\nreturn [{ json: { ...base, ...data } }];"
+      },
+      "id": "12",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{($json.missing_critical || []).length > 0}}",
+              "operation": "isTrue"
+            }
+          ]
+        }
+      },
+      "id": "13",
+      "name": "Needs Clarification?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Ты задаешь 1–3 коротких уточняющих вопроса. Верни ТОЛЬКО JSON: {\"questions\":[],\"hint\":\"\"}."
+          },
+          {
+            "role": "user",
+            "content": "={{\"Сообщение пользователя: \" + $json.message + \"\\nMissing critical: \" + JSON.stringify($json.missing_critical || []) + \"\\nIntent: \" + $json.intent + \"\\n\\nСформируй 1–3 коротких вопроса на русском и короткую подсказку, как измерить/описать параметры.\"}}"
+          }
+        ],
+        "responseFormat": "jsonObject",
+        "temperature": 0.3
+      },
+      "id": "14",
+      "name": "LLM Clarify",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        2000,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const base = $items(\"Parse Classification\")[0]?.json ?? $json;\nconst raw = $json.message?.content ?? $json.choices?.[0]?.message?.content ?? $json.text ?? $json.content ?? $json;\nlet payload;\ntry {\n  payload = typeof raw === \"string\" ? JSON.parse(raw) : raw;\n} catch (e) {\n  payload = {\n    questions: [\"Какие температура и время выпечки, и на какой полке стоит форма?\"],\n    hint: \"Если нет термометра, укажите установленную температуру и режим.\" \n  };\n}\nlet questions = Array.isArray(payload.questions) ? payload.questions.slice(0, 3) : [];\nif (questions.length === 0) {\n  questions = [\"Уточните, пожалуйста, температуру и режим духовки.\"];\n}\nconst hint = payload.hint || \"\";\nconst numbered = questions.map((q, i) => `${i + 1}) ${q}`).join(\"\\n\");\nconst reply = `Уточните, пожалуйста:\\n${numbered}${hint ? `\\nПодсказка: ${hint}` : \"\"}`.trim();\nreturn [\n  {\n    json: {\n      ...base,\n      type: \"clarify\",\n      reply,\n      questions,\n      hint,\n      debug: {\n        assumptions: base.assumptions || [],\n        missing_critical: base.missing_critical || []\n      }\n    }\n  }\n];"
+      },
+      "id": "15",
+      "name": "Build Clarify Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "value1": "={{$json.intent}}",
+        "rules": [
+          {
+            "operation": "equal",
+            "value2": "recipe"
+          },
+          {
+            "operation": "equal",
+            "value2": "step_by_step"
+          },
+          {
+            "operation": "equal",
+            "value2": "adaptation"
+          },
+          {
+            "operation": "equal",
+            "value2": "diagnostics"
+          },
+          {
+            "operation": "equal",
+            "value2": "tool_question"
+          },
+          {
+            "operation": "equal",
+            "value2": "other"
+          }
+        ]
+      },
+      "id": "16",
+      "name": "Route by Intent",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Дай 1–2 рецепта пирога. Укажи замены/подстановки, если есть ограничения (духовка, начинка, форма)."
+            }
+          ]
+        }
+      },
+      "id": "17",
+      "name": "Intent: Recipe",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Составь поэтапный таймлайн выпечки с чекпоинтами готовности и указанием времени."
+            }
+          ]
+        }
+      },
+      "id": "18",
+      "name": "Intent: Step-by-step",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Адаптируй температуру/время/технику под тип духовки, форму и ингредиенты."
+            }
+          ]
+        }
+      },
+      "id": "19",
+      "name": "Intent: Adaptation",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Диагностика: дай блоки «Что сделать сейчас / Топ-3 причины / Как исправить в следующий раз / Быстрый чек-лист»."
+            }
+          ]
+        }
+      },
+      "id": "20",
+      "name": "Intent: Diagnostics",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Дай краткие правила и тесты (готовность, полка, фольга, пар и т.д.)."
+            }
+          ]
+        }
+      },
+      "id": "21",
+      "name": "Intent: Tool Question",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": false,
+        "values": {
+          "string": [
+            {
+              "name": "intent_guidance",
+              "value": "Если не хватает контекста, задай один уточняющий вопрос, иначе дай лучший возможный совет."
+            }
+          ]
+        }
+      },
+      "id": "22",
+      "name": "Intent: Other",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Ты эксперт по пирогам. Отвечай по-русски, практично и без лишних рассуждений. Не давай медсоветы. Не выдумывай точные температуры, если данных нет: используй диапазоны и слова «обычно». Если газовая духовка и вероятен подгоревший низ, предложи защиту снизу (двойной лист, камень, перестановка полки, фольга)."
+          },
+          {
+            "role": "user",
+            "content": "={{\"Пользователь: \" + $json.message + \"\\nIntent: \" + $json.intent + \"\\nGuidance: \" + ($json.intent_guidance || \"\") + \"\\nParams: \" + JSON.stringify($json.params || {}) + \"\\nOven profile: \" + JSON.stringify($json.memory?.oven_profile || null) + \"\\nChat history: \" + JSON.stringify($json.memory?.chat_history || []) + \"\\n\\nСформируй ответ в формате:\\n1) Короткий вывод (1–2 строки)\\n2) Что сделать сейчас (если stage = baking_now/already_baked)\\n3) Причины (топ-3) — только релевантные\\n4) Что изменить в следующий раз — конкретные температуры/время/приемы\\n5) 1 вопрос для уточнения (только если реально улучшит следующий ответ)\\n\\nСледуй intent_guidance.\"}}"
+          }
+        ],
+        "temperature": 0.4
+      },
+      "id": "23",
+      "name": "LLM Answer",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        2400,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const base = $items(\"Parse Classification\")[0]?.json ?? $json;\nconst raw = $json.message?.content ?? $json.choices?.[0]?.message?.content ?? $json.text ?? $json.content ?? $json;\nconst reply = typeof raw === \"string\" ? raw.trim() : JSON.stringify(raw);\nreturn [\n  {\n    json: {\n      ...base,\n      type: \"answer\",\n      reply,\n      debug: {\n        assumptions: base.assumptions || [],\n        missing_critical: base.missing_critical || []\n      }\n    }\n  }\n];"
+      },
+      "id": "24",
+      "name": "Build Answer Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const params = $json.params || {};\nconst profileUpdate = {\n  oven_type: params.oven_type && params.oven_type !== \"unknown\" ? params.oven_type : null,\n  convection: params.convection === true || params.convection === false ? params.convection : null,\n  bakes_bottom_hot: null,\n  typical_temp_c: typeof params.temperature_c === \"number\" ? Math.round(params.temperature_c) : null,\n  notes: null\n};\nreturn [{ json: { ...$json, profile_update: profileUpdate } }];"
+      },
+      "id": "25",
+      "name": "Prepare Memory Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2800,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{!!$env.PG_HOST}}",
+              "operation": "isTrue"
+            }
+          ]
+        }
+      },
+      "id": "26",
+      "name": "PG Available? (Clarify)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO pie_chat_history (user_id, role, content)\nVALUES ($1, 'user', $2), ($1, 'assistant', $3);",
+        "values": "={{[$json.user_id, $json.message, $json.reply]}}"
+      },
+      "id": "27",
+      "name": "Insert Chat (Clarify)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const existing = $json.memory?.chat_history || [];\nconst now = new Date().toISOString();\nconst newEntries = [\n  { role: \"user\", content: $json.message, created_at: now },\n  { role: \"assistant\", content: $json.reply, created_at: now }\n];\nconst chat_store = [...existing, ...newEntries].slice(-10);\nreturn [{ json: { ...$json, chat_store } }];"
+      },
+      "id": "28",
+      "name": "Prepare DS Chat (Clarify)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{'pie_chat_history_' + $json.user_id}}",
+        "value": "={{$json.chat_store}}"
+      },
+      "id": "29",
+      "name": "Set Chat (DS) (Clarify)",
+      "type": "n8n-nodes-base.dataStore",
+      "typeVersion": 1,
+      "position": [
+        2800,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "responseBody": "={{ { type: $json.type, intent: $json.intent, reply: $json.reply, questions: $json.questions, hint: $json.hint, debug: $json.debug } }}",
+        "responseCode": 200
+      },
+      "id": "30",
+      "name": "Respond (Clarify)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        3000,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{!!$env.PG_HOST}}",
+              "operation": "isTrue"
+            }
+          ]
+        }
+      },
+      "id": "31",
+      "name": "PG Available? (Answer)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3000,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO pie_oven_profile (user_id, oven_type, convection, bakes_bottom_hot, typical_temp_c, notes, updated_at)\nVALUES ($1, $2, $3, $4, $5, $6, NOW())\nON CONFLICT (user_id) DO UPDATE SET\n  oven_type = COALESCE(EXCLUDED.oven_type, pie_oven_profile.oven_type),\n  convection = COALESCE(EXCLUDED.convection, pie_oven_profile.convection),\n  bakes_bottom_hot = COALESCE(EXCLUDED.bakes_bottom_hot, pie_oven_profile.bakes_bottom_hot),\n  typical_temp_c = COALESCE(EXCLUDED.typical_temp_c, pie_oven_profile.typical_temp_c),\n  notes = COALESCE(EXCLUDED.notes, pie_oven_profile.notes),\n  updated_at = NOW();",
+        "values": "={{[$json.user_id, $json.profile_update.oven_type, $json.profile_update.convection, $json.profile_update.bakes_bottom_hot, $json.profile_update.typical_temp_c, $json.profile_update.notes]}}"
+      },
+      "id": "32",
+      "name": "Upsert Oven Profile",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        3200,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO pie_chat_history (user_id, role, content)\nVALUES ($1, 'user', $2), ($1, 'assistant', $3);",
+        "values": "={{[$json.user_id, $json.message, $json.reply]}}"
+      },
+      "id": "33",
+      "name": "Insert Chat (Answer)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [
+        3400,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javascript",
+        "code": "const existingProfile = $json.memory?.oven_profile || {};\nconst upd = $json.profile_update || {};\nconst now = new Date().toISOString();\nconst profile_store = {\n  user_id: $json.user_id,\n  oven_type: upd.oven_type ?? existingProfile.oven_type ?? \"unknown\",\n  convection: upd.convection ?? existingProfile.convection ?? \"unknown\",\n  bakes_bottom_hot: existingProfile.bakes_bottom_hot ?? null,\n  typical_temp_c: upd.typical_temp_c ?? existingProfile.typical_temp_c ?? null,\n  notes: existingProfile.notes ?? null,\n  updated_at: now\n};\nconst existing = $json.memory?.chat_history || [];\nconst newEntries = [\n  { role: \"user\", content: $json.message, created_at: now },\n  { role: \"assistant\", content: $json.reply, created_at: now }\n];\nconst chat_store = [...existing, ...newEntries].slice(-10);\nreturn [{ json: { ...$json, profile_store, chat_store } }];"
+      },
+      "id": "34",
+      "name": "Prepare DS Memory (Answer)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3200,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{'pie_oven_profile_' + $json.user_id}}",
+        "value": "={{$json.profile_store}}"
+      },
+      "id": "35",
+      "name": "Set Profile (DS) (Answer)",
+      "type": "n8n-nodes-base.dataStore",
+      "typeVersion": 1,
+      "position": [
+        3400,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{'pie_chat_history_' + $json.user_id}}",
+        "value": "={{$json.chat_store}}"
+      },
+      "id": "36",
+      "name": "Set Chat (DS) (Answer)",
+      "type": "n8n-nodes-base.dataStore",
+      "typeVersion": 1,
+      "position": [
+        3600,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "responseBody": "={{ { type: $json.type, intent: $json.intent, reply: $json.reply, debug: $json.debug } }}",
+        "responseCode": 200
+      },
+      "id": "37",
+      "name": "Respond (Answer)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        3600,
+        -200
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Input": {
+      "main": [
+        [
+          {
+            "node": "PG Available?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PG Available?": {
+      "main": [
+        [
+          {
+            "node": "Create Tables",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Profile (DS)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Tables": {
+      "main": [
+        [
+          {
+            "node": "Get Oven Profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Oven Profile": {
+      "main": [
+        [
+          {
+            "node": "Get Chat History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Chat History": {
+      "main": [
+        [
+          {
+            "node": "Build Memory (Postgres)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Memory (Postgres)": {
+      "main": [
+        [
+          {
+            "node": "LLM Classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Profile (DS)": {
+      "main": [
+        [
+          {
+            "node": "Get Chat (DS)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Chat (DS)": {
+      "main": [
+        [
+          {
+            "node": "Build Memory (DS)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Memory (DS)": {
+      "main": [
+        [
+          {
+            "node": "LLM Classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Classify": {
+      "main": [
+        [
+          {
+            "node": "Parse Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Classification": {
+      "main": [
+        [
+          {
+            "node": "Needs Clarification?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Clarification?": {
+      "main": [
+        [
+          {
+            "node": "LLM Clarify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route by Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Clarify": {
+      "main": [
+        [
+          {
+            "node": "Build Clarify Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Clarify Response": {
+      "main": [
+        [
+          {
+            "node": "PG Available? (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PG Available? (Clarify)": {
+      "main": [
+        [
+          {
+            "node": "Insert Chat (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare DS Chat (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Chat (Clarify)": {
+      "main": [
+        [
+          {
+            "node": "Respond (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare DS Chat (Clarify)": {
+      "main": [
+        [
+          {
+            "node": "Set Chat (DS) (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Chat (DS) (Clarify)": {
+      "main": [
+        [
+          {
+            "node": "Respond (Clarify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Intent": {
+      "main": [
+        [
+          {
+            "node": "Intent: Recipe",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Step-by-step",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Adaptation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Diagnostics",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Tool Question",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Other",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Intent: Other",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Recipe": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Step-by-step": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Adaptation": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Diagnostics": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Tool Question": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent: Other": {
+      "main": [
+        [
+          {
+            "node": "LLM Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Answer": {
+      "main": [
+        [
+          {
+            "node": "Build Answer Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Answer Response": {
+      "main": [
+        [
+          {
+            "node": "Prepare Memory Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Memory Update": {
+      "main": [
+        [
+          {
+            "node": "PG Available? (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PG Available? (Answer)": {
+      "main": [
+        [
+          {
+            "node": "Upsert Oven Profile",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare DS Memory (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Oven Profile": {
+      "main": [
+        [
+          {
+            "node": "Insert Chat (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Chat (Answer)": {
+      "main": [
+        [
+          {
+            "node": "Respond (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare DS Memory (Answer)": {
+      "main": [
+        [
+          {
+            "node": "Set Profile (DS) (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Profile (DS) (Answer)": {
+      "main": [
+        [
+          {
+            "node": "Set Chat (DS) (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Chat (DS) (Answer)": {
+      "main": [
+        [
+          {
+            "node": "Respond (Answer)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "meta": {
+    "instanceId": "pie-assistant"
+  }
+}
